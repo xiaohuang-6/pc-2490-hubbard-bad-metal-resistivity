@@ -1,13 +1,15 @@
 PC-2490 VERIFICATION: PASS
 Manifest files verified: 11
+Source scripts verified (src/): 7 (solve_fixed.py --exact-bubble claim removed)
 Raw HPC shards verified: 8 shards, 2048 samples, max|dRe_C|=5.00e-11, max|dsig_dc|=1.78e-15
-Kernel bounds (M=80, dt=0.25): FK_min_rel=-4.24e-16, Fejer_min_rel=+1.00e-10, Hann_min_rel=-0.026707
+Kernel bounds (M=80, dt=0.25): FK_min_rel=-4.28e-16, Fejer_min_rel=+1.00e-10, Hann_min_rel=-0.026707
 Shard 4 beta=4.0: ESS=11.39/64, Hann_min=-0.1070, FK_min=+1.5366e-03
 Exact beta=0 rational moments (M0, M2/U^2): PASS (all 32 ensembles)
 4x2 canonical ED (16 ensembles): max_zdd_Z=3.08e-15, max_zdd_q=6.92e-08, max|z_C0|=1.53, max|z_sdc03|=1.90
-4x2 grand-canonical ED (24 ensembles): max_U0_vertex_err=1.63e-08, max_zdd_int=2.50e-06, max_U0_thermo_err=2.22e-16
-3x3 torus ED (s4-s7): s4_E0_swing=2.11992t, s4_lZ_spread=6.1816, Z_ratio=483.8x
-Tamper tests: 8/8 REJECTED
+4x2 grand-canonical ED (24 ensembles): max_U0_vertex_err=1.63e-08, max_U0_recomp_err=1.69e-08, max_zdd_int=2.50e-06, max_U0_thermo_err=2.22e-16
+3x3 grand-canonical ED (36 ensembles, 100 Fock sectors): max_U0_vertex_err=4.45e-08, max_U0_recomp_err=4.70e-08, max_fsum_cons=0.00e+00
+3x3 canonical diagnostic (s4-s7): s4_E0_swing=2.11992t, s4_lZ_spread=6.1816, Z_ratio=483.8x, U0_mixed_ctrl_44=[1.0858, 1.0639, 1.2639, 1.4882] (recomp_err=3.55e-15)
+Tamper tests: 10/10 REJECTED
   - T1_manifest_sha256_tamper: REJECTED
   - T2_raw_vs_audit_C0_tamper: REJECTED
   - T3_t0_hermiticity_tamper: REJECTED
@@ -16,3 +18,5 @@ Tamper tests: 8/8 REJECTED
   - T6_U0_vertex_vanishing_tamper: REJECTED
   - T7_gc_full_bubble_ratio_tamper: REJECTED
   - T8_3x3_extreme_twist_lZ_tamper: REJECTED
+  - T9_3x3_gc_U0_vertex_vanishing_tamper: REJECTED
+  - T10_3x3_mixed_u0_control_tamper: REJECTED

@@ -31,6 +31,7 @@
     "expm_multiply_imag_rel_err_U8_b4": 1.74e-14,
     "expm_multiply_real_max_dC_U8_b4": 8.84e-14,
     "enhanced_solver_archived": "data/solve_fixed.py.gz",
+    "solve_fixed_implements_exact_bubble": false,
     "methodological_gaps_in_original": [
       "omits diamagnetic kinetic term <Kx>/L required for f-sum rule",
       "omits <Jx>/L needed to separate connected vs raw Drude weight at fixed twist",
@@ -65,14 +66,28 @@
       "vertex_ratio_U8_n075_eta05": {"b0.5": 1.744, "b1.0": 1.704, "b2.0": 1.564, "b4.0": 1.509},
       "bubble_fsum_deficit_half_filling_b4": {"U4": -0.4465, "U8": -0.5151}
     },
-    "periodic_3x3_torus_ed": {
+    "periodic_3x3_torus_gc_ed": {
       "twist_pt": [0.5235987755982988, 0.5235987755982988],
+      "fock_sectors_total": 100,
+      "fock_space_dim": 262144,
+      "ensembles": 36,
+      "max_U0_vertex_err": 4.45e-8,
+      "max_U0_recomp_err": 4.70e-8,
+      "max_U0_ratio_dev": 6.0e-8,
+      "ratio_U8_n8over9_b05_eta_sweep": {"0.1": 3.143, "0.2": 2.080, "0.3": 1.734, "0.5": 1.456, "1.0": 1.229, "2.0": 1.092},
+      "bubble_fsum_deficit_half_filling_b4": {"U4": -0.1702, "U8": -0.3700}
+    },
+    "periodic_3x3_torus_canonical_diagnostic": {
+      "twist_pt": [0.5235987755982988, 0.5235987755982988],
+      "note": "Mixed ensemble (canonical full vs GC Fermi bubble); NOT pure vertex corrections",
+      "u0_mixed_ensemble_control_44": {"b0.5": 1.085823, "b1.0": 1.063876, "b2.0": 1.263887, "b4.0": 1.488170},
+      "u0_mixed_ensemble_control_43": {"b0.5": 1.089578, "b1.0": 1.026395, "b2.0": 0.924208, "b4.0": 1.215505},
       "shard4_b4_ESS": 11.39,
       "shard4_b4_wmax": 0.227,
       "shard4_E0_swing_t": 2.11992,
       "shard4_lZ_spread": 6.1816,
       "shard4_exact_Z_ratio": 483.8,
-      "vertex_ratio_s6_U8_44_b05": {"eta0.3": 1.526, "eta0.5": 1.284, "eta1.0": 1.105},
+      "mixed_ratio_s6_U8_44_b05_eta_sweep": {"0.1": 2.834, "0.2": 1.841, "0.3": 1.526, "0.5": 1.284, "1.0": 1.105, "2.0": 1.020},
       "nyquist_alias_fraction_s6_b4": 0.02144
     },
     "window_kernels": {
@@ -87,15 +102,16 @@
     }
   },
   "verification": {
-    "verifier": "verify.py (pure Python stdlib)",
+    "verifier": "verify.py (pure Python stdlib, incl. live U=0 recomputations)",
+    "source_scripts": "src/ (7 scripts reproducing Theorem 1-4 ED and shard audit)",
     "runner": "verify.sh",
     "double_run_byte_identical": true,
-    "tamper_tests_rejected": 8,
-    "tamper_tests_total": 8
+    "tamper_tests_rejected": 10,
+    "tamper_tests_total": 10
   },
   "verified_sources": [
     {"ref": "Qin et al., Annu. Rev. Condens. Matter Phys. 13, 275-302 (2022)", "arxiv": "2104.00064", "access": "HTML Secs. 5.4, 6.2"},
-    {"ref": "Vucicevic et al., Phys. Rev. Lett. 123, 036601 (2019)", "arxiv": "1811.08343", "access": "LaTeX cluster_cond.tex"},
+    {"ref": "Vucicevic et al., Phys. Rev. Lett. 123, 036601 (2019)", "arxiv": "1811.08343", "access": "LaTeX cluster_cond.tex (intro cites Brown et al. 3/2 max FTLM-vs-DMFT diff) and Fig4.pdf"},
     {"ref": "Pham & Khatami (2026)", "arxiv": "2602.03771", "access": "HTML v1 Eqs. (5)-(6), Sec. IV.5"},
     {"ref": "Brown et al., Science 363, 379-382 (2019)", "arxiv": "1802.09456", "access": "abstract"},
     {"ref": "Huang et al., Science 366, 987-990 (2019)", "arxiv": "1806.08346", "access": "abstract"},

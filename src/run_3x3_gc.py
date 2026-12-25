@@ -220,12 +220,12 @@ def build_3x3_projs(nu, nd):
 
 
 def _worker_diag_block(task):
-    nu, nd, k_list = task
-    su = build_3x3_sector(nu, _G_AX, _G_AY)
-    sd = build_3x3_sector(nd, _G_AX, _G_AY)
+    nu, nd, k_list, ax, ay, U, cache_dir = task
+    su = build_3x3_sector(nu, ax, ay)
+    sd = build_3x3_sector(nd, ax, ay)
     K = sp.kronsum(sd["K"], su["K"], format="csr")
     dbl = (su["occ"] @ sd["occ"].T).ravel()
-    H = K + sp.diags(_G_U * dbl, format="csr")
+    H = K + sp.diags(U * dbl, format="csr")
     projs = build_3x3_projs(nu, nd)
     ev_out = {}
     for key in k_list:
@@ -235,23 +235,23 @@ def _worker_diag_block(task):
         Hb = (P.conj().T @ (H @ P)).toarray()
         Hb = 0.5 * (Hb + Hb.conj().T)
         ev, ec = la.eigh(Hb)
-        p_path = os.path.join(_G_CACHE, f"eig_{nu}_{nd}_{key[0]}_{key[1]}.npz")
+        p_path = os.path.join(cache_dir, f"eig_{nu}_{nd}_{key[0]}_{key[1]}.npz")
         np.savez(p_path, ev=ev, ec=ec)
         ev_out[key] = ev
     return (nu, nd, ev_out)
 
 
 def _worker_full_sector(task):
-    nu, nd, k_list = task
+    nu, nd, k_list, ax, ay, cache_dir, combos, emins, zss = task
     w_sec = 1.0 if nu == nd else 2.0
-    su = build_3x3_sector(nu, _G_AX, _G_AY)
-    sd = build_3x3_sector(nd, _G_AX, _G_AY)
+    su = build_3x3_sector(nu, ax, ay)
+    sd = build_3x3_sector(nd, ax, ay)
     Jx = sp.kronsum(sd["Jx"], su["Jx"], format="csr")
     Jy = sp.kronsum(sd["Jy"], su["Jy"], format="csr")
     Kx = sp.kronsum(sd["Kx"], su["Kx"], format="csr")
     Ky = sp.kronsum(sd["Ky"], su["Ky"], format="csr")
     projs = build_3x3_projs(nu, nd)
-    n_c = len(_G_COMBOS)
+    n_c = len(combos)
     out = [dict(
         neg_k=0.0, Jmean_x=0.0, Jmean_y=0.0, C0=0.0, M2=0.0, C_inf=0.0,
         f_reg=0.0, f_alias=0.0,
@@ -263,12 +263,14 @@ def _worker_full_sector(task):
         if key not in projs:
             continue
         P = projs[key]
-        ev, ec = _G_EIG_MEM[(nu, nd)][key]
+        with np.load(os.path.join(cache_dir, f"eig_{nu}_{nd}_{key[0]}_{key[1]}.npz")) as dat:
+            ev = dat["ev"]
+            ec = dat["ec"]
         # Check if any combo has significant probability in this block
         active_any = False
         ps = []
-        for ci, (_, beta, mu) in enumerate(_G_COMBOS):
-            p = np.exp(-beta * (ev - mu * (nu + nd) - _G_EMIN[ci])) / _G_ZS[ci]
+        for ci, (_, beta, mu) in enumerate(combos):
+            p = np.exp(-beta * (ev - mu * (nu + nd) - emins[ci])) / zss[ci]
             ps.append(p)
             if p.max() > 1e-13:
                 active_any = True
@@ -332,109 +334,226 @@ def _worker_full_sector(task):
     return out
 
 
-def _worker_bubble_pair(task):
-    """Accumulate A_{k,up}(nu) fixed-grid histograms for transition (nu, nd) -> (nu+1, nd).
+def _exact_drude_sorted(os_, ws_, beta, pref, tol):
+    """Exact zero-bin-width Drude weight from sorted poles, merging gaps <= tol."""
+    if len(os_) == 0:
+        return 0.0, 0.0
+    brk = np.empty(len(os_), dtype=bool)
+    brk[0] = True
+    brk[1:] = np.diff(os_) > tol
+    grp = np.cumsum(brk) - 1
+    n_g = int(grp[-1]) + 1
+    wsum = np.bincount(grp, weights=ws_, minlength=n_g)
+    nz = np.flatnonzero(wsum > 1e-14)
+    wm = wsum[nz]
+    om = np.bincount(grp, weights=os_ * ws_, minlength=n_g)[nz] / wm
+    focc = 1.0 / (1.0 + np.exp(np.clip(beta * om, -500, 500)))
+    return pref * float(np.sum((wm ** 2) * beta * focc * (1.0 - focc))), float(wm.sum())
 
-    Uses exact spin-swap symmetry so only diagonalized sectors (a >= b) are loaded:
-      - If nu >= nd: apply c_{k,up}^dag = kron(C_k, I_dn) on (nu, nd) -> (nu+1, nd).
-      - If nu < nd:  apply c_{k,dn}^dag = kron(I_up, C_k) on (nd, nu) -> (nd, nu+1).
+
+_SLAB_INNER = (-5.137, -2.319, -0.641, 0.583, 2.173, 5.291)
+_SLAB_GUARD = 1e-8
+
+
+def _exact_drude_slabbed(ol, wl, beta, pref):
+    """Exact zero-bin-width D_bub at tol=1e-10 and 1e-12 with low peak RAM.
+
+    Partitions poles into disjoint slabs separated by a +-1e-8 guard band around
+    _SLAB_INNER. Because |tol| <= 1e-10 << 1e-8, no two degenerate poles can split
+    across a slab/guard boundary unless a non-guard pole sits within 1e-9 of a
+    guard pole (checked explicitly, falling back to full sort if ever violated).
     """
-    nu, nd, k_list = task
-    n_c = len(_G_COMBOS)
-    if nu >= nd:
-        a0, b0 = nu, nd
-        a1, b1 = nu + 1, nd
-        on_up = True
-    else:
-        a0, b0 = nd, nu
-        a1, b1 = nd, nu + 1
-        on_up = False
+    b10 = b12 = wn10 = 0.0
+    n_slabs = len(_SLAB_INNER) + 1
+    edges = (-1e99,) + _SLAB_INNER + (1e99,)
+    # Build per-slab chunks without holding a second full concatenated copy
+    guard_o, guard_w = [], []
+    slab_o = [[] for _ in range(n_slabs)]
+    slab_w = [[] for _ in range(n_slabs)]
+    for oa, wa in zip(ol, wl):
+        gm = np.zeros(len(oa), dtype=bool)
+        for e in _SLAB_INNER:
+            gm |= np.abs(oa - e) < _SLAB_GUARD
+        if np.any(gm):
+            guard_o.append(oa[gm])
+            guard_w.append(wa[gm])
+        rem = ~gm
+        if np.any(rem):
+            or_ = oa[rem]
+            wr_ = wa[rem]
+            sidx = np.searchsorted(_SLAB_INNER, or_)
+            for s in range(n_slabs):
+                sm = sidx == s
+                if np.any(sm):
+                    slab_o[s].append(or_[sm])
+                    slab_w[s].append(wr_[sm])
+    # Exactness guard: check no pole in guard sits within 1e-9 of slab edge (distance >= _SLAB_GUARD)
+    g_lo_min = g_hi_max = None
+    if guard_o:
+        og = np.concatenate(guard_o)
+        wg = np.concatenate(guard_w)
+        # Every slab pole is >= _SLAB_GUARD from each edge; safe unless a guard pole is within
+        # 1e-9 of the outer boundary (edge +- _SLAB_GUARD).
+        for e in _SLAB_INNER:
+            if np.any((np.abs(og - e) >= _SLAB_GUARD - 1e-9) & (np.abs(og - e) < _SLAB_GUARD)):
+                # Fallback to exact global sort
+                oa_all = np.concatenate(ol)
+                wa_all = np.concatenate(wl)
+                order = np.argsort(oa_all)
+                os_, ws_ = oa_all[order], wa_all[order]
+                del oa_all, wa_all, order
+                d10, wn = _exact_drude_sorted(os_, ws_, beta, pref, 1e-10)
+                d12, _ = _exact_drude_sorted(os_, ws_, beta, pref, 1e-12)
+                return d10, d12, wn
+        order = np.argsort(og)
+        os_, ws_ = og[order], wg[order]
+        del og, wg, order
+        d10, wn = _exact_drude_sorted(os_, ws_, beta, pref, 1e-10)
+        d12, _ = _exact_drude_sorted(os_, ws_, beta, pref, 1e-12)
+        b10 += d10
+        b12 += d12
+        wn10 += wn
+        del os_, ws_
+    for s in range(n_slabs):
+        if not slab_o[s]:
+            continue
+        oa_s = np.concatenate(slab_o[s])
+        wa_s = np.concatenate(slab_w[s])
+        slab_o[s] = slab_w[s] = None
+        order = np.argsort(oa_s)
+        os_, ws_ = oa_s[order], wa_s[order]
+        del oa_s, wa_s, order
+        d10, wn = _exact_drude_sorted(os_, ws_, beta, pref, 1e-10)
+        d12, _ = _exact_drude_sorted(os_, ws_, beta, pref, 1e-12)
+        b10 += d10
+        b12 += d12
+        wn10 += wn
+        del os_, ws_
+    return b10, b12, wn10
 
-    # Quick skip if neither sector has non-negligible weight in any combo
-    any_active = False
-    for ci, (_, beta, mu) in enumerate(_G_COMBOS):
-        for (sa, sb) in ((a0, b0), (a1, b1)):
-            for ev in _G_EIGS[(sa, sb)].values():
-                if np.exp(-beta * (ev.min() - mu * (sa + sb) - _G_EMIN[ci])) / _G_ZS[ci] > 1e-13:
-                    any_active = True
+
+def _worker_bubble_k_batch(task):
+    """Compute exact zero-bin-width D_bub and dw=0.02 A_{k,up}(nu) for (k_idx, ci_list).
+
+    Reads eigensystems on demand from cache_dir (zero multi-GB fork RAM bloat) and
+    uses slab-guarded exact sorting so peak worker RAM stays small.
+    """
+    k_idx, ci_list, ax, ay, cache_dir, combos, emins, zss, eigs, compute_exact_dbub = task
+    kx, ky = k_idx // 3, k_idx % 3
+    amp = np.array([np.exp(-1j * 2 * np.pi * (kx * (i % 3) + ky * (i // 3)) / 3.0) / 3.0 for i in range(L)])
+    vx = 2.0 * math.sin(2.0 * math.pi * kx / 3.0 + ax)
+    vy = 2.0 * math.sin(2.0 * math.pi * ky / 3.0 + ay)
+    v2_avg = 0.5 * (vx ** 2 + vy ** 2)
+    pref = (2.0 / L) * v2_avg
+
+    n_b = len(ci_list)
+    ol = [[] for _ in range(n_b)]
+    wl = [[] for _ in range(n_b)]
+    wsum = np.zeros((n_b, POLE_NB))
+    owsum = np.zeros((n_b, POLE_NB))
+
+    for nu in range(L):
+        for nd in range(L + 1):
+            if nu >= nd:
+                a0, b0 = nu, nd
+                a1, b1 = nu + 1, nd
+                on_up = True
+            else:
+                a0, b0 = nd, nu
+                a1, b1 = nd, nu + 1
+                on_up = False
+
+            any_active = False
+            for ci in ci_list:
+                _, beta, mu = combos[ci]
+                for (sa, sb) in ((a0, b0), (a1, b1)):
+                    for ev0_min in eigs[(sa, sb)].values():
+                        if math.exp(-beta * (ev0_min - mu * (sa + sb) - emins[ci])) / zss[ci] > 1e-13:
+                            any_active = True
+                            break
+                    if any_active:
+                        break
+                if any_active:
                     break
-            if any_active:
-                break
-        if any_active:
-            break
-    if not any_active:
-        return []
-
-    sa0 = build_3x3_sector(a0, _G_AX, _G_AY)
-    sb0 = build_3x3_sector(b0, _G_AX, _G_AY)
-    if on_up:
-        s_src = sa0
-        s_dst = build_3x3_sector(a1, _G_AX, _G_AY)
-        I_other = sp.eye(len(sb0["masks"]), format="csr")
-    else:
-        s_src = sb0
-        s_dst = build_3x3_sector(b1, _G_AX, _G_AY)
-        I_other = sp.eye(len(sa0["masks"]), format="csr")
-
-    c_ops = []
-    for i in range(L):
-        ii = np.flatnonzero(s_src["occ"][:, i] == 0)
-        jj = s_dst["inv"][s_src["masks"][ii] ^ (1 << i)]
-        sgn = (-1.0) ** s_src["occ"][ii, :i].sum(axis=1)
-        c_ops.append(sp.csr_matrix((sgn, (jj, ii)), shape=(len(s_dst["masks"]), len(s_src["masks"]))))
-
-    projs0 = build_3x3_projs(a0, b0)
-    projs1 = build_3x3_projs(a1, b1)
-    eig0 = _G_EIG_MEM[(a0, b0)]
-    eig1 = _G_EIG_MEM[(a1, b1)]
-    wsum = np.zeros((n_c, 9, POLE_NB))
-    owsum = np.zeros((n_c, 9, POLE_NB))
-
-    for k_idx in k_list:
-        kx, ky = k_idx // 3, k_idx % 3
-        amp = np.array([np.exp(-1j * 2 * np.pi * (kx * (i % 3) + ky * (i // 3)) / 3.0) / 3.0 for i in range(L)])
-        Ck = sum(amp[i] * c_ops[i] for i in range(L))
-        C_full = sp.kron(Ck, I_other, format="csr") if on_up else sp.kron(I_other, Ck, format="csr")
-        for (kx0, ky0), (ev0, ec0) in eig0.items():
-            k1 = ((kx0 + kx) % 3, (ky0 + ky) % 3)
-            if k1 not in eig1:
+            if not any_active:
                 continue
-            ev1, ec1 = eig1[k1]
-            active_ci = []
-            for ci, (_, beta, mu) in enumerate(_G_COMBOS):
-                p0_max = math.exp(-beta * (ev0[0] - mu * (a0 + b0) - _G_EMIN[ci])) / _G_ZS[ci]
-                p1_max = math.exp(-beta * (ev1[0] - mu * (a1 + b1) - _G_EMIN[ci])) / _G_ZS[ci]
-                if p0_max >= 1e-13 or p1_max >= 1e-13:
-                    active_ci.append(ci)
-            if not active_ci:
-                continue
-            P0 = projs0[(kx0, ky0)]
-            P1 = projs1[k1]
-            M = ec1.conj().T @ (P1.conj().T @ (C_full @ P0)) @ ec0
-            absM2 = np.abs(M) ** 2
-            dE0 = ev1[:, None] - ev0[None, :]
-            for ci in active_ci:
-                _, beta, mu = _G_COMBOS[ci]
-                pn = np.exp(-beta * (ev0 - mu * (a0 + b0) - _G_EMIN[ci])) / _G_ZS[ci]
-                pm = np.exp(-beta * (ev1 - mu * (a1 + b1) - _G_EMIN[ci])) / _G_ZS[ci]
-                W = (pn[None, :] + pm[:, None]) * absM2
-                keep = W > 1e-14
-                if np.any(keep):
-                    oa = dE0[keep] - mu
-                    wa = W[keep]
-                    bidx = np.floor((oa - POLE_MIN) / POLE_DW).astype(int)
-                    if np.any((bidx < 0) | (bidx >= POLE_NB)):
-                        raise ValueError(f"Pole out of range [{POLE_MIN}, {POLE_MAX}]: [{oa.min()}, {oa.max()}]")
-                    wsum[ci, k_idx] += np.bincount(bidx, weights=wa, minlength=POLE_NB)
-                    owsum[ci, k_idx] += np.bincount(bidx, weights=oa * wa, minlength=POLE_NB)
-    # Return compact sparse non-zero entries to avoid multi-GB pipe transfers
-    sparse_out = []
-    for ci in range(n_c):
-        for k_idx in range(9):
-            nz = np.flatnonzero(wsum[ci, k_idx] > 0.0)
-            if len(nz):
-                sparse_out.append((ci, k_idx, nz, wsum[ci, k_idx, nz], owsum[ci, k_idx, nz]))
-    return sparse_out
+
+            sa0 = build_3x3_sector(a0, ax, ay)
+            sb0 = build_3x3_sector(b0, ax, ay)
+            if on_up:
+                s_src = sa0
+                s_dst = build_3x3_sector(a1, ax, ay)
+                I_other = sp.eye(len(sb0["masks"]), format="csr")
+            else:
+                s_src = sb0
+                s_dst = build_3x3_sector(b1, ax, ay)
+                I_other = sp.eye(len(sa0["masks"]), format="csr")
+
+            c_ops = []
+            for i in range(L):
+                ii = np.flatnonzero(s_src["occ"][:, i] == 0)
+                jj = s_dst["inv"][s_src["masks"][ii] ^ (1 << i)]
+                sgn = (-1.0) ** s_src["occ"][ii, :i].sum(axis=1)
+                c_ops.append(sp.csr_matrix((sgn, (jj, ii)), shape=(len(s_dst["masks"]), len(s_src["masks"]))))
+            Ck = sum(amp[i] * c_ops[i] for i in range(L))
+            C_full = sp.kron(Ck, I_other, format="csr") if on_up else sp.kron(I_other, Ck, format="csr")
+            projs0 = build_3x3_projs(a0, b0)
+            projs1 = build_3x3_projs(a1, b1)
+
+            for (kx0, ky0), ev0_min in eigs[(a0, b0)].items():
+                k1 = ((kx0 + kx) % 3, (ky0 + ky) % 3)
+                if k1 not in eigs[(a1, b1)]:
+                    continue
+                ev1_min = eigs[(a1, b1)][k1]
+                active_bi = []
+                for bi, ci in enumerate(ci_list):
+                    _, beta, mu = combos[ci]
+                    p0_max = math.exp(-beta * (ev0_min - mu * (a0 + b0) - emins[ci])) / zss[ci]
+                    p1_max = math.exp(-beta * (ev1_min - mu * (a1 + b1) - emins[ci])) / zss[ci]
+                    if p0_max >= 1e-13 or p1_max >= 1e-13:
+                        active_bi.append((bi, ci))
+                if not active_bi:
+                    continue
+                with np.load(os.path.join(cache_dir, f"eig_{a0}_{b0}_{kx0}_{ky0}.npz")) as d0:
+                    ev0, ec0 = d0["ev"], d0["ec"]
+                with np.load(os.path.join(cache_dir, f"eig_{a1}_{b1}_{k1[0]}_{k1[1]}.npz")) as d1:
+                    ev1, ec1 = d1["ev"], d1["ec"]
+                P0 = projs0[(kx0, ky0)]
+                P1 = projs1[k1]
+                M = ec1.conj().T @ (P1.conj().T @ (C_full @ P0)) @ ec0
+                absM2 = np.abs(M) ** 2
+                dE0 = ev1[:, None] - ev0[None, :]
+                for bi, ci in active_bi:
+                    _, beta, mu = combos[ci]
+                    pn = np.exp(-beta * (ev0 - mu * (a0 + b0) - emins[ci])) / zss[ci]
+                    pm = np.exp(-beta * (ev1 - mu * (a1 + b1) - emins[ci])) / zss[ci]
+                    W = (pn[None, :] + pm[:, None]) * absM2
+                    keep = W > 1e-14
+                    if np.any(keep):
+                        oa = dE0[keep] - mu
+                        wa = W[keep]
+                        if compute_exact_dbub:
+                            ol[bi].append(oa)
+                            wl[bi].append(wa)
+                        bidx = np.floor((oa - POLE_MIN) / POLE_DW).astype(int)
+                        if np.any((bidx < 0) | (bidx >= POLE_NB)):
+                            raise ValueError(f"Pole out of range [{POLE_MIN}, {POLE_MAX}]: [{oa.min()}, {oa.max()}]")
+                        wsum[bi] += np.bincount(bidx, weights=wa, minlength=POLE_NB)
+                        owsum[bi] += np.bincount(bidx, weights=oa * wa, minlength=POLE_NB)
+
+    out = []
+    for bi, ci in enumerate(ci_list):
+        _, beta, _ = combos[ci]
+        if compute_exact_dbub:
+            bD_10, bD_12, wn_10 = _exact_drude_slabbed(ol[bi], wl[bi], beta, pref)
+            assert abs(wn_10 - 1.0) < 1e-5, f"Exact A norm err c={ci} k=({kx},{ky}): {wn_10}"
+        else:
+            bD_10 = bD_12 = 0.0
+        ol[bi] = None
+        wl[bi] = None
+        nz = np.flatnonzero(wsum[bi] > 0.0)
+        out.append((ci, k_idx, bD_10, bD_12, nz, wsum[bi, nz], owsum[bi, nz]))
+    return out
 
 
 def eval_u0_gc_analytic(target_n, beta, ax, ay):
@@ -465,7 +584,7 @@ def eval_u0_gc_analytic(target_n, beta, ax, ay):
     return mu, D, 0.5 * (neg_kx + neg_ky)
 
 
-def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
+def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N, exact_dbub=False):
     global _G_AX, _G_AY, _G_U, _G_CACHE, _G_COMBOS, _G_EMIN, _G_ZS, _G_EIGS, _G_EIG_MEM
     t0 = time.time()
     _G_AX, _G_AY, _G_U = ax, ay, U
@@ -481,12 +600,12 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
         if dim_est >= 3000:
             for kx in range(3):
                 for ky in range(3):
-                    diag_tasks.append((nu, nd, [(kx, ky)]))
+                    diag_tasks.append((nu, nd, [(kx, ky)], ax, ay, U, cache_dir))
         else:
-            diag_tasks.append((nu, nd, [(kx, ky) for kx in range(3) for ky in range(3)]))
+            diag_tasks.append((nu, nd, [(kx, ky) for kx in range(3) for ky in range(3)], ax, ay, U, cache_dir))
 
     eigs = {p: {} for p in pairs_ge}
-    with mp.get_context("fork").Pool(workers) as pool:
+    with mp.get_context("spawn").Pool(workers) as pool:
         for nu, nd, ev_out in pool.imap_unordered(_worker_diag_block, diag_tasks, chunksize=1):
             eigs[(nu, nd)].update(ev_out)
     t_diag = time.time() - t0
@@ -531,66 +650,56 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
             zss.append(Zs)
             lzs.append(-beta * emin + math.log(Zs))
 
-    _G_COMBOS = combos
-    _G_EMIN = emins
-    _G_ZS = zss
-    _G_EIGS = eigs
-
-    # Load all eigensystems once into read-only parent RAM for zero-I/O COW fork sharing
-    t_ld = time.time()
-    eig_mem = {}
-    for (nu, nd), d in eigs.items():
-        em_s = {}
-        for key in d:
-            p_path = os.path.join(cache_dir, f"eig_{nu}_{nd}_{key[0]}_{key[1]}.npz")
-            dat = np.load(p_path)
-            em_s[key] = (dat["ev"].copy(), dat["ec"].copy())
-            dat.close()
-        eig_mem[(nu, nd)] = em_s
-    _G_EIG_MEM = eig_mem
-    print(f"[3x3-GC U={U:.0f}] Loaded all 55 sectors into RAM for COW fork in {time.time() - t_ld:.1f}s", flush=True)
+    # Keep only ground-state eigenvalue per block for activity checks (tiny RAM)
+    eigs_min = {p: {k: float(ev[0]) for k, ev in d.items()} for p, d in eigs.items()}
 
     # Full conductivity summed across all 55 unique sectors (with spin-swap weight 1 or 2)
     t1 = time.time()
     n_c = len(combos)
+    full_tasks = [(nu, nd, kl, ax, ay, cache_dir, combos, emins, zss) for nu, nd, kl, *_ in diag_tasks]
     full_acc = [dict(
         neg_k=0.0, Jmean_x=0.0, Jmean_y=0.0, C0=0.0, M2=0.0, C_inf=0.0,
         f_reg=0.0, f_alias=0.0,
         sig_eta=np.zeros(len(ETAS)),
         reg_hist=np.zeros(SPEC_NB),
     ) for _ in range(n_c)]
-    with mp.get_context("fork").Pool(workers) as pool:
-        for res in pool.imap_unordered(_worker_full_sector, diag_tasks, chunksize=1):
+    with mp.get_context("spawn").Pool(workers) as pool:
+        for res in pool.imap_unordered(_worker_full_sector, full_tasks, chunksize=1):
             for ci in range(n_c):
                 for k, v in res[ci].items():
                     full_acc[ci][k] += v
     t_full = time.time() - t1
     print(f"[3x3-GC U={U:.0f}] Full conductivity done in {t_full:.1f}s", flush=True)
 
-    # Single-particle spectral function A_{k,up}(nu) across all 90 pairs (nu=0..8, nd=0..9)
-    # COW-shared RAM means splitting large pairs by k_idx has zero disk I/O overhead.
+    # Exact zero-bin-width D_bub + dw=0.02 A_{k,up}(nu) per (k_idx, ci_batch) in spawn pool.
+    # For beta <= 0.5, run 1 combo per task with slab-guarded sort to keep peak worker RAM small.
     t2 = time.time()
-    bub_tasks = []
-    for nu in range(L):
-        for nd in range(L + 1):
-            dim_pair = (math.comb(L, nu) + math.comb(L, nu + 1)) * math.comb(L, nd)
-            if dim_pair >= 15000:
-                for k_idx in range(9):
-                    bub_tasks.append((dim_pair, nu, nd, [k_idx]))
-            else:
-                bub_tasks.append((dim_pair, nu, nd, list(range(9))))
-    bub_tasks.sort(key=lambda t: -t[0])
-    bub_tasks = [(nu, nd, kl) for _, nu, nd, kl in bub_tasks]
+    ci_batches = []
+    hi_b = [ci for ci, (_, beta, _) in enumerate(combos) if beta <= 0.5]
+    lo_b = [ci for ci, (_, beta, _) in enumerate(combos) if beta > 0.5]
+    for ci in hi_b:
+        ci_batches.append([ci])
+    for i in range(0, len(lo_b), 3):
+        ci_batches.append(lo_b[i : i + 3])
+    want_exact_dbub = (U == 0.0) or exact_dbub
+    bub_tasks = [(k_idx, cb, ax, ay, cache_dir, combos, emins, zss, eigs_min, want_exact_dbub) for cb in ci_batches for k_idx in range(9)]
     wsum_tot = np.zeros((n_c, 9, POLE_NB))
     owsum_tot = np.zeros((n_c, 9, POLE_NB))
-    with mp.get_context("fork").Pool(workers) as pool:
-        for sparse_out in pool.imap_unordered(_worker_bubble_pair, bub_tasks, chunksize=1):
-            for ci, k_idx, nz, ws_nz, ows_nz in sparse_out:
+    bD_exact = np.zeros(n_c)
+    bD_tol1e12 = np.zeros(n_c)
+    done_cnt = 0
+    with mp.get_context("spawn").Pool(min(workers, len(bub_tasks))) as pool:
+        for batch_out in pool.imap_unordered(_worker_bubble_k_batch, bub_tasks, chunksize=1):
+            done_cnt += 1
+            for ci, k_idx, b10, b12, nz, ws_nz, ows_nz in batch_out:
+                bD_exact[ci] += b10
+                bD_tol1e12[ci] += b12
                 wsum_tot[ci, k_idx, nz] += ws_nz
                 owsum_tot[ci, k_idx, nz] += ows_nz
-    _G_EIG_MEM = None
+            if done_cnt % 9 == 0 or done_cnt == len(bub_tasks):
+                print(f"[3x3-GC U={U:.0f}] bubble tasks {done_cnt}/{len(bub_tasks)} ({time.time() - t2:.1f}s)", flush=True)
     t_bub = time.time() - t2
-    print(f"[3x3-GC U={U:.0f}] Bubble spectral poles done in {t_bub:.1f}s", flush=True)
+    print(f"[3x3-GC U={U:.0f}] Exact zero-bin D_bub + spectral poles done in {t_bub:.1f}s", flush=True)
 
     # Assemble results per (target_n, beta)
     out = {}
@@ -604,8 +713,12 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
         sf_om03 = spec_hist_to_lorentz(fa["reg_hist"], 0.3) + D_conn * 0.3 / (OM_GRID ** 2 + 0.09)
         sf_om05 = spec_hist_to_lorentz(fa["reg_hist"], 0.5) + D_conn * 0.5 / (OM_GRID ** 2 + 0.25)
 
-        bD = 0.0
-        bfr = 0.0
+        bD = float(bD_exact[ci])
+        bD12 = float(bD_tol1e12[ci])
+        if want_exact_dbub:
+            assert abs(bD - bD12) < 1e-8, f"3x3 GC D_bub tol instability U={U} c={ci}: {bD} vs {bD12}"
+        bD_hist = 0.0
+        bfr_hist = 0.0
         bfalias = 0.0
         sb_eta = np.zeros(len(ETAS))
         b_hist = np.zeros(SPEC_NB)
@@ -627,13 +740,13 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
             focc = 1.0 / (1.0 + np.exp(np.clip(beta * oms, -500, 500)))
             dO = oms[None, :] - oms[:, None]
             md = np.abs(dO) < 1e-9
-            bD += float(np.sum((Wab * (beta * focc * (1.0 - focc))[:, None])[md]))
+            bD_hist += float(np.sum((Wab * (beta * focc * (1.0 - focc))[:, None])[md]))
             mr = ~md
             if np.any(mr):
                 df = focc[:, None] - focc[None, :]
                 Km = np.zeros_like(dO)
                 Km[mr] = (df[mr] / dO[mr]) * Wab[mr]
-                bfr += float(np.sum(Km))
+                bfr_hist += float(np.sum(Km))
                 bfalias += float(np.sum(Km[np.abs(dO) > 4.0 * math.pi]))
                 kb = mr & (Km > 1e-13)
                 if np.any(kb):
@@ -642,9 +755,11 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
                     for ie, eta in enumerate(ETAS):
                         sb_eta[ie] += float(np.sum(wb * eta / (ob ** 2 + eta ** 2)))
                     add_to_spec_hist(b_hist, ob, wb)
-        sb_eta += bD / np.array(ETAS)
-        sb_om03 = spec_hist_to_lorentz(b_hist, 0.3) + bD * 0.3 / (OM_GRID ** 2 + 0.09)
-        sb_om05 = spec_hist_to_lorentz(b_hist, 0.5) + bD * 0.5 / (OM_GRID ** 2 + 0.25)
+        bftot = bD_hist + bfr_hist
+        bfr = bftot - bD
+        sb_eta += bD_hist / np.array(ETAS)
+        sb_om03 = spec_hist_to_lorentz(b_hist, 0.3) + bD_hist * 0.3 / (OM_GRID ** 2 + 0.09)
+        sb_om05 = spec_hist_to_lorentz(b_hist, 0.5) + bD_hist * 0.5 / (OM_GRID ** 2 + 0.25)
 
         if U == 0.0:
             mu_an, D_an, nK_an = eval_u0_gc_analytic(target_n, beta, ax, ay)
@@ -657,7 +772,7 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
 
         n_tag = f"{target_n:.4f}"
         key_str = f"U{int(U)}_n{n_tag}_b{beta}"
-        out[key_str] = dict(
+        rec = dict(
             U=U, n_target=target_n, n_actual=n_actuals[ci], mu=mu, beta=beta,
             lZ=lzs[ci],
             neg_k=fa["neg_k"],
@@ -666,8 +781,8 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
             zdd_diff=(D_raw + fa["f_reg"]) - fa["neg_k"],
             f_alias=fa["f_alias"],
             C0=fa["C0"], M2=fa["M2"],
-            bub_D=bD, bub_freg=bfr, bub_ftot=bD + bfr,
-            bub_fsum_diff=(bD + bfr) - fa["neg_k"],
+            bub_ftot=bftot,
+            bub_fsum_diff=bftot - fa["neg_k"],
             bub_falias=bfalias,
             etas=list(ETAS),
             sig_full_conn_eta=[round(float(x), 8) for x in sf_eta],
@@ -679,10 +794,16 @@ def solve_one_U(U, ax, ay, workers, cache_root, targets_n=TARGETS_N):
             sig_full_conn_om05=[round(float(x), 8) for x in sf_om05],
             sig_bub_om05=[round(float(x), 8) for x in sb_om05],
         )
+        if want_exact_dbub:
+            rec["bub_D"] = bD
+            rec["bub_D_tol1e12"] = bD12
+            rec["bub_freg"] = bfr
+        out[key_str] = rec
+        db_str = f"D_b={bD:.6f} (tol12={bD12:.6f}) " if want_exact_dbub else "D_b=omitted "
         print(
             f"[GC3] {key_str}: mu={mu:+.4f} <-K>/L={fa['neg_k']:.5f} D_c={D_conn:.5f} "
-            f"fR={fa['f_reg']:.5f} D_b={bD:.5f} f_b={bD+bfr:.5f} "
-            f"({(bD+bfr-fa['neg_k'])/fa['neg_k']:+.2%}) "
+            f"fR={fa['f_reg']:.5f} {db_str}f_b={bftot:.5f} "
+            f"({(bftot-fa['neg_k'])/fa['neg_k']:+.2%}) "
             f"ratio={[round(float(a/b), 3) for a, b in zip(sf_eta, sb_eta)]}",
             flush=True,
         )
@@ -700,6 +821,7 @@ def main():
     ap.add_argument("--workers", type=int, default=min(16, os.cpu_count() or 1))
     ap.add_argument("--u-values", type=float, nargs="+", default=[0.0, 4.0, 8.0])
     ap.add_argument("--cache-dir", default=None)
+    ap.add_argument("--exact-dbub", action="store_true", help="Compute exact zero-bin-width D_bub for U>0 (U=0 is always exact)")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -710,6 +832,13 @@ def main():
             cluster="3x3 periodic torus (all 100 Fock sectors, 262144 states)",
             ensemble="grand-canonical (mu_up = mu_dn = mu matched to target n)",
             twist_pt=[ax, ay],
+            bub_D_note=(
+                "Exact zero-bin-width D_bub (|dE| <= 1e-10, checked vs 1e-12) is stored for U=0 "
+                "(and for U>0 when --exact-dbub is passed). For U>0 in the archived bundle, the "
+                "bin-width-sensitive D_bub/bub_freg split is omitted rather than tabulating "
+                "dw=0.02 histogram-binned values; only binning-insensitive bub_ftot and "
+                "sigma_bub(eta >= 0.1) are retained."
+            ),
             pole_bin_dw=POLE_DW,
             om_grid=[round(float(x), 4) for x in OM_GRID],
             grand_canonical_3x3=res,
@@ -722,12 +851,12 @@ def main():
     if args.cache_dir:
         os.makedirs(args.cache_dir, exist_ok=True)
         for U in args.u_values:
-            res.update(solve_one_U(U, ax, ay, args.workers, args.cache_dir))
+            res.update(solve_one_U(U, ax, ay, args.workers, args.cache_dir, exact_dbub=args.exact_dbub))
             write_checkpoint()
     else:
         with tempfile.TemporaryDirectory(prefix="pc2490_3x3gc_") as td:
             for U in args.u_values:
-                res.update(solve_one_U(U, ax, ay, args.workers, td))
+                res.update(solve_one_U(U, ax, ay, args.workers, td, exact_dbub=args.exact_dbub))
                 write_checkpoint()
 
     print(f"Wrote {args.output} ({os.path.getsize(args.output)} bytes) in {time.time() - t0:.1f}s", flush=True)

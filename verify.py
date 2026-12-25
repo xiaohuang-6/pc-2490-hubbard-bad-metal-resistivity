@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure-stdlib deterministic verification suite for PC-2490 partial result (rev 1).
+"""Pure-stdlib deterministic verification suite for PC-2490 partial result (rev 2).
 
 Checks:
   1. SHA-256 digests and byte sizes of every archived .gz file in data/manifest.json.
@@ -15,17 +15,18 @@ Checks:
   6. Exact 4x2 canonical ED invariants: annealed Kohn-f-sum-plateau identity (Z''=0),
      quenched identity with beta*<J_x>^2/L, M2 positivity, aliasing (>4*pi),
      and 16/16 HPC-vs-ED z-scores recomputed from raw Re_C_Z.
-  7. Exact 4x2 grand-canonical ED invariants (24 entries), INCLUDING live pure-stdlib
-     from-scratch recomputation of all 8 U=0 entries (exact vertex vanishing) and the
-     16 U=0 2D thermodynamic-limit (256x256 BZ) benchmark points.
+  7. Exact 4x2 grand-canonical ED invariants (24 entries), exact zero-bin-width D_bub
+     degeneracy-tolerance stability (|dE|<=1e-10 vs 1e-12), bin-width convergence check,
+     INCLUDING live pure-stdlib from-scratch recomputation of all 8 U=0 entries (exact
+     vertex vanishing) and the 16 U=0 2D thermodynamic-limit (256x256 BZ) benchmark points.
   8. Exact 3x3 grand-canonical ED invariants (36 entries, all 100 Fock sectors at
-     (pi/6, pi/6)), INCLUDING live pure-stdlib from-scratch recomputation of all 12
-     U=0 entries (ratio = 1.00000000 exactly in same ensemble).
+     (pi/6, pi/6)), verifying no binned D_bub/bub_freg is stored for U>0, AND live
+     pure-stdlib from-scratch recomputation of all 12 U=0 entries (ratio = 1.00000000).
   9. Exact 3x3 canonical diagnostic invariants: Shard 4 extreme-twist E0 swing and
-     log(Z/N) collapse, canonical s4-s7 bounds, AND live pure-stdlib from-scratch
-     recomputation of the exact U=0 canonical-full vs GC-Fermi-bubble control
-     (proving why mixed-ensemble 3x3 ratios are NOT pure vertex corrections).
- 10. Ten non-tautological fail-closed tamper tests perturbing real observables in
+     log(Z/N) collapse, verifying no binned D_bub/bub_freg is stored for s4-s7, AND
+     live pure-stdlib from-scratch recomputation of the exact U=0 canonical-full vs
+     GC-Fermi-bubble control.
+ 10. Twelve non-tautological fail-closed tamper tests perturbing real observables in
      memory and routing mutated data through the exact same verifier functions.
 """
 import copy
@@ -372,15 +373,31 @@ def verify_4x2_gc(ed_gc, ed_can):
     gc = ed_gc["grand_canonical_4x2"]
     if len(gc) != 24:
         raise ValueError(f"Expected 24 GC entries (3 U x 2 n x 4 beta), got {len(gc)}")
+    if ed_gc.get("pole_drude_tol") != 1e-10 or ed_gc.get("pole_drude_check_tol") != 1e-12:
+        raise ValueError("Missing or unexpected 4x2 GC zero-bin-width pole_drude_tol metadata")
+    conv = ed_gc["bin_width_convergence_check"]
+    if not (conv["hist_D_bub"][0] > conv["hist_D_bub"][1] > conv["hist_D_bub"][2] > conv["exact_merge_D_bub"][0]):
+        raise ValueError("4x2 bin-width convergence check not strictly decreasing toward exact merge")
     max_u0_err = 0.0
     max_u0_recomp_err = 0.0
     max_zdd_int = 0.0
+    max_dbub_tol_diff = 0.0
     for k, r in gc.items():
         if abs(r["n_actual"] - r["n_target"]) > 1e-8:
             raise ValueError(f"Density mismatch in {k}")
         zerr = abs(r["D_raw_Z"] + r["f_reg_Z"] - r["neg_kx_Z"])
         if abs(zerr - r["zdd_err_Z"]) > 1e-10:
             raise ValueError(f"zdd_err_Z inconsistency in {k}")
+        dtol = abs(r["bub_drude_Z"] - r["bub_drude_Z_tol1e12"])
+        max_dbub_tol_diff = max(max_dbub_tol_diff, dtol)
+        if dtol > 1e-8:
+            raise ValueError(f"4x2 GC D_bub tolerance instability (1e-10 vs 1e-12) in {k}: {dtol}")
+        if r["bub_drude_Z"] > r["bub_drude_Z_hist_dw02"] + 1e-8:
+            raise ValueError(f"Exact D_bub exceeds dw=0.02 binned sum in {k}")
+        if abs((r["bub_drude_Z"] + r["bub_freg_Z"]) - r["bub_ftot_Z"]) > 1e-12:
+            raise ValueError(f"4x2 GC bub_drude + bub_freg != bub_ftot in {k}")
+        if abs((r["bub_ftot_Z"] - r["neg_kx_Z"]) - r["bub_fsum_diff_Z"]) > 1e-10:
+            raise ValueError(f"4x2 GC bub_fsum_diff inconsistency in {k}")
         if r["U"] == 0.0:
             du = abs(r["D_conn_Z"] - r["bub_drude_Z"])
             max_u0_err = max(max_u0_err, du)
@@ -447,6 +464,7 @@ def verify_4x2_gc(ed_gc, ed_can):
         max_u0_recomp_err=max_u0_recomp_err,
         max_zdd_interacting=max_zdd_int,
         max_u0_thermo_err=max_u0_th,
+        max_dbub_tol_diff=max_dbub_tol_diff,
     )
 
 
@@ -496,11 +514,15 @@ def verify_3x3_gc(ed_3x3_gc):
         max_fsum_cons = max(max_fsum_cons, fcons)
         if fcons > 1e-10:
             raise ValueError(f"3x3 GC f-sum consistency error in {k}: {fcons}")
-        if abs((r["bub_D"] + r["bub_freg"] - r["neg_k"]) - r["bub_fsum_diff"]) > 1e-10:
+        if abs((r["bub_ftot"] - r["neg_k"]) - r["bub_fsum_diff"]) > 1e-10:
             raise ValueError(f"3x3 GC bub_fsum_diff inconsistency in {k}")
-        if r["neg_k"] <= 0.0 or r["C0"] <= 0.0 or r["M2"] <= 0.0:
+        if r["neg_k"] <= 0.0 or r["C0"] <= 0.0 or r["M2"] <= 0.0 or r["bub_ftot"] <= 0.0:
             raise ValueError(f"3x3 GC positivity fail in {k}")
         if r["U"] == 0.0:
+            if abs(r["bub_D"] - r["bub_D_tol1e12"]) > 1e-8:
+                raise ValueError(f"3x3 GC U=0 D_bub tol mismatch in {k}")
+            if abs((r["bub_D"] + r["bub_freg"]) - r["bub_ftot"]) > 1e-12:
+                raise ValueError(f"3x3 GC U=0 bub_D + bub_freg != bub_ftot in {k}")
             du = abs(r["D_conn"] - r["bub_D"])
             max_u0_err = max(max_u0_err, du)
             if du > 1e-7 or abs(r["f_reg"]) > 1e-9 or abs(r["bub_freg"]) > 1e-9:
@@ -519,11 +541,16 @@ def verify_3x3_gc(ed_3x3_gc):
             for rat in r["ratio_conn"]:
                 if abs(rat - 1.0) > 1e-6:
                     raise ValueError(f"3x3 GC U=0 ratio != 1 in {k}: {rat}")
+        else:
+            if "bub_D" in r or "bub_freg" in r:
+                raise ValueError(f"Unexpected binned bub_D/bub_freg retained for interacting 3x3 GC {k}")
         for i, eta in enumerate(ETAS_ED):
             sf = r["sig_full_conn_eta"][i]
             sb = r["sig_bub_eta"][i]
-            if eta * sf < r["D_conn"] - 1e-6 or eta * sb < r["bub_D"] - 1e-6:
-                raise ValueError(f"3x3 GC Drude bound fail in {k} eta={eta}")
+            if eta * sf < r["D_conn"] - 1e-6:
+                raise ValueError(f"3x3 GC full Drude bound fail in {k} eta={eta}")
+            if r["U"] == 0.0 and eta * sb < r["bub_D"] - 1e-6:
+                raise ValueError(f"3x3 GC U=0 bubble Drude bound fail in {k} eta={eta}")
             if sf <= 0.0 or sb <= 0.0:
                 raise ValueError(f"3x3 GC non-positive sigma in {k} eta={eta}")
             if abs(sf / sb - r["ratio_conn"][i]) > 1e-5 * max(1.0, abs(r["ratio_conn"][i])):
@@ -621,13 +648,15 @@ def verify_3x3(ed_3x3):
     for sid, blk in res.items():
         for b in BETAS:
             r = blk[f"b{b}"]
-            if r["neg_k"] <= 0.0 or r["C0"] <= 0.0 or r["M2"] <= 0.0:
+            if r["neg_k"] <= 0.0 or r["C0"] <= 0.0 or r["M2"] <= 0.0 or r["bub_ftot"] <= 0.0:
                 raise ValueError(f"Positivity fail 3x3 {sid} b={b}")
+            if "bub_D" in r or "bub_freg" in r:
+                raise ValueError(f"Unexpected binned bub_D/bub_freg retained for 3x3 canonical {sid} b={b}")
             for i, eta in enumerate(ETAS_ED):
                 sf = r["sig_full_conn_eta"][i]
                 sb = r["sig_bub_eta"][i]
-                if eta * sf < r["D_conn"] - 1e-6 or eta * sb < r["bub_D"] - 1e-6:
-                    raise ValueError(f"Drude bound fail 3x3 {sid} b={b} eta={eta}")
+                if eta * sf < r["D_conn"] - 1e-6 or sb <= 0.0:
+                    raise ValueError(f"Drude/positivity bound fail 3x3 {sid} b={b} eta={eta}")
                 if abs(sf / sb - r["ratio_conn"][i]) > 1e-5 * max(1.0, abs(r["ratio_conn"][i])):
                     raise ValueError(f"Ratio fail 3x3 {sid} b={b} eta={eta}")
             if sid in ("s6", "s7") and r["f_alias"] / r["neg_k"] < 0.01:
@@ -711,6 +740,18 @@ def run_tamper_tests(data_manifest, raw_shards, bundle):
         verify_3x3(e3)
     expect_fail("T10_3x3_mixed_u0_control_tamper", t10)
 
+    def t11():
+        eg = copy.deepcopy(bundle["ed_4x2_gc"])
+        eg["grand_canonical_4x2"]["U8_n0.75_b0.5"]["bub_drude_Z_tol1e12"] += 1e-5
+        verify_4x2_gc(eg, bundle["ed_4x2_can"])
+    expect_fail("T11_4x2_gc_dbub_tol_stability_tamper", t11)
+
+    def t12():
+        g3 = copy.deepcopy(bundle["ed_3x3_gc"])
+        g3["grand_canonical_3x3"]["U8_n0.8889_b0.5"]["bub_D"] = 0.00076
+        verify_3x3_gc(g3)
+    expect_fail("T12_3x3_gc_binned_dbub_regression_tamper", t12)
+
     return tests
 
 
@@ -746,9 +787,11 @@ def main():
           f"max|z_sdc03|={can_chk['max_z_sdc03']:.2f}")
     print(f"4x2 grand-canonical ED (24 ensembles): max_U0_vertex_err={gc_chk['max_u0_vertex_err']:.2e}, "
           f"max_U0_recomp_err={gc_chk['max_u0_recomp_err']:.2e}, "
-          f"max_zdd_int={gc_chk['max_zdd_interacting']:.2e}, max_U0_thermo_err={gc_chk['max_u0_thermo_err']:.2e}")
+          f"max_zdd_int={gc_chk['max_zdd_interacting']:.2e}, max_U0_thermo_err={gc_chk['max_u0_thermo_err']:.2e}, "
+          f"max|D_bub(1e-10)-D_bub(1e-12)|={gc_chk['max_dbub_tol_diff']:.2e}")
     print(f"3x3 grand-canonical ED (36 ensembles, 100 Fock sectors): max_U0_vertex_err={g3_chk['max_u0_err']:.2e}, "
-          f"max_U0_recomp_err={g3_chk['max_u0_recomp_err']:.2e}, max_fsum_cons={g3_chk['max_fsum_cons']:.2e}")
+          f"max_U0_recomp_err={g3_chk['max_u0_recomp_err']:.2e}, max_fsum_cons={g3_chk['max_fsum_cons']:.2e} "
+          f"(binned D_bub omitted for U>0)")
     print(f"3x3 canonical diagnostic (s4-s7): s4_E0_swing={t3_chk['s4_E0_swing']:.5f}t, "
           f"s4_lZ_spread={t3_chk['s4_lZ_spread']:.4f}, Z_ratio={t3_chk['s4_Z_ratio']:.1f}x, "
           f"U0_mixed_ctrl_44={t3_chk['ctrl_44_ratios']} (recomp_err={t3_chk['max_ctrl_err']:.2e})")

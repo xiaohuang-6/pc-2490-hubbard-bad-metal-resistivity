@@ -17,6 +17,7 @@ import gzip
 import itertools
 import json
 import math
+import multiprocessing as mp
 import os
 import time
 import numpy as np
@@ -281,7 +282,7 @@ def diag_3x3_sector(nu, nd, U, ax, ay, proj_cache, perm_cache, need_ops=True):
     return su, sd, sdata
 
 
-def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubble=True):
+def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubble=True, exact_dbub=False):
     L = 9
     su, sd, sdata = diag_3x3_sector(nu, nd, U, ax, ay, proj_cache, perm_cache, need_ops=True)
     emin = min(float(v[1][0]) for v in sdata.values())
@@ -383,24 +384,24 @@ def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubbl
 
     I_dn = sp.eye(len(sd["masks"]), format="csr")
 
-    def get_poles_for_spin(su_ref, sd_ref, sdata_ref, sd_p_ref, sd_m_ref, c_p, c_m, on_up=True):
-        poles_raw = {(kx, ky): {b: ([], []) for b in BETAS} for kx in range(3) for ky in range(3)}
+    def get_binned_and_mu(su_ref, sd_ref, sdata_ref, sd_p_ref, sd_m_ref, c_p, c_m, target_nsig, on_up=True):
+        """Pass 1: accumulate dw=0.02 histograms (tiny RAM) and solve mu_s per beta."""
+        binned_all = {b: {} for b in BETAS}
+        mu_by_b = {}
         p_by_b = {}
         for b in BETAS:
             Zs = sum(float(np.exp(-b * (v[1] - emin)).sum()) for v in sdata_ref.values())
             p_by_b[b] = {k: np.exp(-b * (v[1] - emin)) / Zs for k, v in sdata_ref.items()}
+        I_other = sp.eye(len(sd_ref["masks"]) if on_up else len(su_ref["masks"]), format="csr")
         for kx in range(3):
             for ky in range(3):
+                ol_b = {b: [] for b in BETAS}
+                wl_b = {b: [] for b in BETAS}
                 amp = np.array([np.exp(-1j * 2 * np.pi * (kx * (i % 3) + ky * (i // 3)) / 3.0) / 3.0 for i in range(L)])
                 Cp = sum(amp[i] * c_p[i] for i in range(L))
                 Cm = sum(amp[i].conj() * c_m[i] for i in range(L))
-                if on_up:
-                    Cp_full = sp.kron(Cp, I_dn, format="csr")
-                    Cm_full = sp.kron(Cm, I_dn, format="csr")
-                else:
-                    I_up = sp.eye(len(su_ref["masks"]), format="csr")
-                    Cp_full = sp.kron(I_up, Cp, format="csr")
-                    Cm_full = sp.kron(I_up, Cm, format="csr")
+                Cp_full = sp.kron(Cp, I_other, format="csr") if on_up else sp.kron(I_other, Cp, format="csr")
+                Cm_full = sp.kron(Cm, I_other, format="csr") if on_up else sp.kron(I_other, Cm, format="csr")
                 for (kx0, ky0), v0 in sdata_ref.items():
                     P0, ev0, ec0 = v0[0], v0[1], v0[2]
                     k1 = ((kx0 + kx) % 3, (ky0 + ky) % 3)
@@ -420,18 +421,178 @@ def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubbl
                         Wp = pn[None, :] * absMp2
                         kp = Wp > 1e-13
                         if np.any(kp):
-                            poles_raw[(kx, ky)][b][0].append(dEp[kp])
-                            poles_raw[(kx, ky)][b][1].append(Wp[kp])
+                            ol_b[b].append(dEp[kp])
+                            wl_b[b].append(Wp[kp])
                         Wm = pn[None, :] * absMm2
                         km = Wm > 1e-13
                         if np.any(km):
-                            poles_raw[(kx, ky)][b][0].append(dEm[km])
-                            poles_raw[(kx, ky)][b][1].append(Wm[km])
-        return poles_raw
+                            ol_b[b].append(dEm[km])
+                            wl_b[b].append(Wm[km])
+                for b in BETAS:
+                    oa = np.concatenate(ol_b[b])
+                    wa = np.concatenate(wl_b[b])
+                    o_b, w_b = bin_poles(oa, wa, dw=0.02)
+                    assert abs(w_b.sum() - 1.0) < 1e-5, f"A norm err {w_b.sum()}"
+                    binned_all[b][(kx, ky)] = (o_b, w_b)
+                    del oa, wa
+                del ol_b, wl_b
+        for b in BETAS:
+            lo, hi = -20.0, 20.0
+            for _ in range(70):
+                mid = 0.5 * (lo + hi)
+                occ_m = sum(
+                    float(np.sum(wb / (1.0 + np.exp(np.clip(b * (ob - mid), -500, 500)))))
+                    for ob, wb in binned_all[b].values()
+                ) / L
+                if occ_m < target_nsig:
+                    lo = mid
+                else:
+                    hi = mid
+            mu_by_b[b] = 0.5 * (lo + hi)
+        return binned_all, mu_by_b, p_by_b
 
-    poles_up = get_poles_for_spin(su, sd, sdata, sd_p, sd_m, c_plus_ops, c_minus_ops, on_up=True)
+    def eval_exact_drude_spin(su_ref, sd_ref, sdata_ref, sd_p_ref, sd_m_ref, c_p, c_m, mu_by_b, p_by_b, on_up=True):
+        """Pass 2: exact zero-bin-width D_bub one (k, beta) at a time (low peak RAM)."""
+        d10_out = {b: {"x": 0.0, "y": 0.0} for b in BETAS}
+        d12_out = {b: {"x": 0.0, "y": 0.0} for b in BETAS}
+        I_other = sp.eye(len(sd_ref["masks"]) if on_up else len(su_ref["masks"]), format="csr")
+        for kx in range(3):
+            for ky in range(3):
+                vx = 2.0 * math.sin(2.0 * math.pi * kx / 3.0 + ax)
+                vy = 2.0 * math.sin(2.0 * math.pi * ky / 3.0 + ay)
+                px_pref = (1.0 / L) * (vx ** 2)
+                py_pref = (1.0 / L) * (vy ** 2)
+                amp = np.array([np.exp(-1j * 2 * np.pi * (kx * (i % 3) + ky * (i // 3)) / 3.0) / 3.0 for i in range(L)])
+                Cp = sum(amp[i] * c_p[i] for i in range(L))
+                Cm = sum(amp[i].conj() * c_m[i] for i in range(L))
+                Cp_full = sp.kron(Cp, I_other, format="csr") if on_up else sp.kron(I_other, Cp, format="csr")
+                Cm_full = sp.kron(Cm, I_other, format="csr") if on_up else sp.kron(I_other, Cm, format="csr")
+                # Stream matrix elements directly into per-beta pole lists without caching 900 MB blk_pairs
+                for b in BETAS:
+                    ol, wl = [], []
+                    for (kx0, ky0), v0 in sdata_ref.items():
+                        pn = p_by_b[b][(kx0, ky0)]
+                        if pn.max() < 1e-14:
+                            continue
+                        P0, ev0, ec0 = v0[0], v0[1], v0[2]
+                        k1 = ((kx0 + kx) % 3, (ky0 + ky) % 3)
+                        P1, ev1, ec1 = sd_p_ref[k1]
+                        Mp = ec1.conj().T @ (P1.conj().T @ (Cp_full @ P0)) @ ec0
+                        Wp = pn[None, :] * (np.abs(Mp) ** 2)
+                        kp = Wp > 1e-13
+                        if np.any(kp):
+                            ol.append((ev1[:, None] - ev0[None, :])[kp])
+                            wl.append(Wp[kp])
+                        k2 = ((kx0 - kx) % 3, (ky0 - ky) % 3)
+                        P2, ev2, ec2 = sd_m_ref[k2]
+                        Mm = ec2.conj().T @ (P2.conj().T @ (Cm_full @ P0)) @ ec0
+                        Wm = pn[None, :] * (np.abs(Mm) ** 2)
+                        km = Wm > 1e-13
+                        if np.any(km):
+                            ol.append((ev0[None, :] - ev2[:, None])[km])
+                            wl.append(Wm[km])
+                    oa = np.concatenate(ol)
+                    wa = np.concatenate(wl)
+                    del ol, wl
+                    order = np.argsort(oa)
+                    os_ = oa[order]
+                    ws_ = wa[order]
+                    del oa, wa, order
+                    mu_s = mu_by_b[b]
+                    u10, wn10 = exact_drude_sorted(os_, ws_, b, mu_s, 1.0, 1e-10)
+                    u12, _ = exact_drude_sorted(os_, ws_, b, mu_s, 1.0, 1e-12)
+                    del os_, ws_
+                    assert abs(wn10 - 1.0) < 1e-5, f"Exact A norm err {wn10}"
+                    d10_out[b]["x"] += px_pref * u10
+                    d10_out[b]["y"] += py_pref * u10
+                    d12_out[b]["x"] += px_pref * u12
+                    d12_out[b]["y"] += py_pref * u12
+        return d10_out, d12_out
+
+    def bin_poles(oa, wa, dw=0.02):
+        lo = math.floor(float(oa.min()) / dw) * dw
+        idx = np.floor((oa - lo) / dw).astype(int)
+        n_b = int(idx.max()) + 1
+        wsum = np.bincount(idx, weights=wa, minlength=n_b)
+        nz = np.flatnonzero(wsum > 1e-14)
+        w_nz = wsum[nz]
+        osum = np.bincount(idx, weights=oa * wa, minlength=n_b)[nz] / w_nz
+        return osum, w_nz
+
+    def exact_drude_sorted(os_, ws_, beta, mu_s, pref, tol):
+        if len(os_) == 0:
+            return 0.0, 0.0
+        brk = np.empty(len(os_), dtype=bool)
+        brk[0] = True
+        brk[1:] = np.diff(os_) > tol
+        grp = np.cumsum(brk) - 1
+        n_g = int(grp[-1]) + 1
+        wsum = np.bincount(grp, weights=ws_, minlength=n_g)
+        nz = np.flatnonzero(wsum > 1e-14)
+        wm = wsum[nz]
+        om = np.bincount(grp, weights=os_ * ws_, minlength=n_g)[nz] / wm
+        fa = 1.0 / (1.0 + np.exp(np.clip(beta * (om - mu_s), -500, 500)))
+        return pref * float(np.sum((wm ** 2) * beta * fa * (1.0 - fa))), float(wm.sum())
+
+    def finish_spin_bubble(binned_all, mu_by_b, d10_map, d12_map):
+        out_by_b = {}
+        for beta in BETAS:
+            binned = binned_all[beta]
+            mu_s = mu_by_b[beta]
+            out_dir = {}
+            for dir_n, use_x in [("x", True), ("y", False)]:
+                bD = d10_map[beta][dir_n] if d10_map is not None else None
+                bD12 = d12_map[beta][dir_n] if d12_map is not None else None
+                if bD is not None:
+                    assert abs(bD - bD12) < 1e-8, f"3x3 can D_bub tol instability b={beta}: {bD} vs {bD12}"
+                bD_hist = 0.0
+                bfr_hist = 0.0
+                s_eta = np.zeros(len(ETAS))
+                b_hist = np.zeros(N_BINS)
+                for (kx, ky), (ob, wb) in binned.items():
+                    v = 2.0 * math.sin(2.0 * math.pi * (kx if use_x else ky) / 3.0 + (ax if use_x else ay))
+                    pref = (1.0 / L) * (v ** 2)
+                    fa = 1.0 / (1.0 + np.exp(np.clip(beta * (ob - mu_s), -500, 500)))
+                    dO = ob[None, :] - ob[:, None]
+                    Wab = pref * (wb[:, None] * wb[None, :])
+                    md = np.abs(dO) < 1e-9
+                    ff = beta * fa * (1.0 - fa)
+                    bD_h = float(np.sum((Wab * ff[:, None])[md]))
+                    bD_hist += bD_h
+                    mr = ~md
+                    if np.any(mr):
+                        df = fa[:, None] - fa[None, :]
+                        Km = np.zeros_like(dO)
+                        Km[mr] = (df[mr] / dO[mr]) * Wab[mr]
+                        bfr_hist += float(np.sum(Km))
+                        kb = mr & (Km > 1e-13)
+                        if np.any(kb):
+                            ok = dO[kb]
+                            wk = Km[kb]
+                            for ie, eta in enumerate(ETAS):
+                                s_eta[ie] += float(np.sum(wk * eta / (ok ** 2 + eta ** 2)))
+                            add_to_hist(b_hist, ok, wk)
+                s_eta += bD_hist / np.array(ETAS)
+                s_om03 = hist_to_lorentz(b_hist, 0.3) + bD_hist * 0.3 / (OM_GRID ** 2 + 0.09)
+                ftot = bD_hist + bfr_hist
+                out_dir[dir_n] = dict(
+                    D=bD, D_tol1e12=bD12, f_tot=ftot,
+                    f_reg=(ftot - bD) if bD is not None else None,
+                    sig_eta=s_eta, sig_om03=s_om03, mu=mu_s,
+                )
+            out_by_b[beta] = out_dir
+        return out_by_b
+
+    bin_u, mu_u, p_u = get_binned_and_mu(su, sd, sdata, sd_p, sd_m, c_plus_ops, c_minus_ops, nu / L, on_up=True)
+    if exact_dbub:
+        d10_u, d12_u = eval_exact_drude_spin(su, sd, sdata, sd_p, sd_m, c_plus_ops, c_minus_ops, mu_u, p_u, on_up=True)
+    else:
+        d10_u = d12_u = None
+    bu_all = finish_spin_bubble(bin_u, mu_u, d10_u, d12_u)
+    del sd_p, sd_m, c_plus_ops, c_minus_ops, bin_u, p_u
+
     if nu == nd:
-        poles_dn = poles_up
+        bd_all = bu_all
     else:
         _, s_dp, sd_dp = diag_eig_only(nu, nd + 1)
         _, s_dm, sd_dm = diag_eig_only(nu, nd - 1)
@@ -445,77 +606,24 @@ def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubbl
             jj2 = s_dm["inv"][sd["masks"][ii2] ^ (1 << i)]
             sgn2 = (-1.0) ** sd["occ"][ii2, :i].sum(axis=1)
             cd_m.append(sp.csr_matrix((sgn2, (jj2, ii2)), shape=(len(s_dm["masks"]), len(sd["masks"]))))
-        poles_dn = get_poles_for_spin(su, sd, sdata, sd_dp, sd_dm, cd_p, cd_m, on_up=False)
-
-    def bin_poles(om_list, wt_list, dw=0.02):
-        oa = np.concatenate(om_list)
-        wa = np.concatenate(wt_list)
-        lo = math.floor(float(oa.min()) / dw) * dw
-        idx = np.floor((oa - lo) / dw).astype(int)
-        n_b = int(idx.max()) + 1
-        wsum = np.bincount(idx, weights=wa, minlength=n_b)
-        nz = np.flatnonzero(wsum > 1e-14)
-        w_nz = wsum[nz]
-        osum = np.bincount(idx, weights=oa * wa, minlength=n_b)[nz] / w_nz
-        return osum, w_nz
+        bin_d, mu_d, p_d = get_binned_and_mu(su, sd, sdata, sd_dp, sd_dm, cd_p, cd_m, nd / L, on_up=False)
+        if exact_dbub:
+            d10_d, d12_d = eval_exact_drude_spin(su, sd, sdata, sd_dp, sd_dm, cd_p, cd_m, mu_d, p_d, on_up=False)
+        else:
+            d10_d = d12_d = None
+        bd_all = finish_spin_bubble(bin_d, mu_d, d10_d, d12_d)
+        del sd_dp, sd_dm, cd_p, cd_m, bin_d, p_d
 
     bub_res = {}
     for beta in BETAS:
-        def spin_bubble(poles_sp, target_nsig):
-            binned = {}
-            for key in poles_sp:
-                o_b, w_b = bin_poles(poles_sp[key][beta][0], poles_sp[key][beta][1], dw=0.02)
-                assert abs(w_b.sum() - 1.0) < 1e-5, f"A norm err {w_b.sum()}"
-                binned[key] = (o_b, w_b)
-            lo, hi = -20.0, 20.0
-            for _ in range(70):
-                mid = 0.5 * (lo + hi)
-                occ_m = sum(
-                    float(np.sum(wb / (1.0 + np.exp(np.clip(beta * (ob - mid), -500, 500)))))
-                    for ob, wb in binned.values()
-                ) / L
-                if occ_m < target_nsig:
-                    lo = mid
-                else:
-                    hi = mid
-            mu_s = 0.5 * (lo + hi)
-            out_dir = {}
-            for dir_n, use_x in [("x", True), ("y", False)]:
-                bD = 0.0
-                bfr = 0.0
-                s_eta = np.zeros(len(ETAS))
-                b_hist = np.zeros(N_BINS)
-                for (kx, ky), (ob, wb) in binned.items():
-                    v = 2.0 * math.sin(2.0 * math.pi * (kx if use_x else ky) / 3.0 + (ax if use_x else ay))
-                    fa = 1.0 / (1.0 + np.exp(np.clip(beta * (ob - mu_s), -500, 500)))
-                    dO = ob[None, :] - ob[:, None]
-                    Wab = (1.0 / L) * (v ** 2) * (wb[:, None] * wb[None, :])
-                    md = np.abs(dO) < 1e-9
-                    ff = beta * fa * (1.0 - fa)
-                    bD += float(np.sum((Wab * ff[:, None])[md]))
-                    mr = ~md
-                    if np.any(mr):
-                        df = fa[:, None] - fa[None, :]
-                        Km = np.zeros_like(dO)
-                        Km[mr] = (df[mr] / dO[mr]) * Wab[mr]
-                        bfr += float(np.sum(Km))
-                        kb = mr & (Km > 1e-13)
-                        if np.any(kb):
-                            ok = dO[kb]
-                            wk = Km[kb]
-                            for ie, eta in enumerate(ETAS):
-                                s_eta[ie] += float(np.sum(wk * eta / (ok ** 2 + eta ** 2)))
-                            add_to_hist(b_hist, ok, wk)
-                s_eta += bD / np.array(ETAS)
-                s_om03 = hist_to_lorentz(b_hist, 0.3) + bD * 0.3 / (OM_GRID ** 2 + 0.09)
-                out_dir[dir_n] = dict(D=bD, f_reg=bfr, sig_eta=s_eta, sig_om03=s_om03, mu=mu_s)
-            return out_dir
-
-        bu = spin_bubble(poles_up, nu / L)
-        bd = bu if nu == nd else spin_bubble(poles_dn, nd / L)
+        bu = bu_all[beta]
+        bd = bd_all[beta]
         bub_res[beta] = {
             d: dict(
-                D=bu[d]["D"] + bd[d]["D"], f_reg=bu[d]["f_reg"] + bd[d]["f_reg"],
+                D=(bu[d]["D"] + bd[d]["D"]) if bu[d]["D"] is not None else None,
+                D_tol1e12=(bu[d]["D_tol1e12"] + bd[d]["D_tol1e12"]) if bu[d]["D_tol1e12"] is not None else None,
+                f_tot=bu[d]["f_tot"] + bd[d]["f_tot"],
+                f_reg=(bu[d]["f_reg"] + bd[d]["f_reg"]) if bu[d]["f_reg"] is not None else None,
                 sig_eta=bu[d]["sig_eta"] + bd[d]["sig_eta"],
                 sig_om03=bu[d]["sig_om03"] + bd[d]["sig_om03"],
                 mu_up=bu[d]["mu"], mu_dn=bd[d]["mu"],
@@ -525,67 +633,107 @@ def eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubbl
     return full_res, bub_res
 
 
+def _worker_shard_3x3(spec):
+    U, nu, nd, sid, exact_dbub = spec
+    ax = ay = math.pi / 6.0
+    proj_cache, perm_cache = {}, {}
+    t1 = time.time()
+    fr, br = eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubble=True, exact_dbub=exact_dbub)
+    entry = {}
+    for beta in BETAS:
+        fx, fy = fr[beta]["x"], fr[beta]["y"]
+        bx, by = br[beta]["x"], br[beta]["y"]
+        sf = 0.5 * (fx["sig_conn_eta"] + fy["sig_conn_eta"])
+        sb = 0.5 * (bx["sig_eta"] + by["sig_eta"])
+        nk = 0.5 * (fx["neg_k"] + fy["neg_k"])
+        Df = 0.5 * (fx["D_conn"] + fy["D_conn"])
+        ff = Df + 0.5 * (fx["f_reg"] + fy["f_reg"])
+        fb = 0.5 * (bx["f_tot"] + by["f_tot"])
+        fa = 0.5 * (fx["f_alias"] + fy["f_alias"])
+        rec = dict(
+            E0=fr[beta]["E0"], lZ=fr[beta]["lZ"],
+            neg_k=nk, D_raw=0.5 * (fx["D_raw"] + fy["D_raw"]), D_conn=Df,
+            bJm2=0.5 * (fx["bJm2"] + fy["bJm2"]),
+            f_reg=0.5 * (fx["f_reg"] + fy["f_reg"]), f_tot_conn=ff, f_alias=fa,
+            C0=0.5 * (fx["C0"] + fy["C0"]), M2=0.5 * (fx["M2"] + fy["M2"]),
+            bub_ftot=fb,
+            mu_up=bx["mu_up"], mu_dn=bx["mu_dn"],
+            etas=ETAS,
+            sig_full_conn_eta=[round(float(x), 8) for x in sf],
+            sig_bub_eta=[round(float(x), 8) for x in sb],
+            ratio_conn=[round(float(a / b), 8) for a, b in zip(sf, sb)],
+            sig_full_om03=[round(float(x), 8) for x in 0.5 * (fx["sig_conn_om03"] + fy["sig_conn_om03"])],
+            sig_bub_om03=[round(float(x), 8) for x in 0.5 * (bx["sig_om03"] + by["sig_om03"])],
+        )
+        if bx["D"] is not None:
+            Db = 0.5 * (bx["D"] + by["D"])
+            Db12 = 0.5 * (bx["D_tol1e12"] + by["D_tol1e12"])
+            rec["bub_D"] = Db
+            rec["bub_D_tol1e12"] = Db12
+            rec["bub_freg"] = 0.5 * (bx["f_reg"] + by["f_reg"])
+            print(f"[CAN3] s{sid} b={beta}: D_f={Df:.5f} D_b={Db:.6f} (tol12={Db12:.6f})", flush=True)
+        else:
+            print(f"[CAN3] s{sid} b={beta}: D_f={Df:.5f} f_b={fb:.5f} (D_b omitted)", flush=True)
+        entry[f"b{beta}"] = rec
+    print(f"[CAN3] s{sid} done in {time.time() - t1:.1f}s", flush=True)
+    return f"s{sid}", entry
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--results-4", default=os.path.join(REPO_ROOT, "data", "results_4.json.gz"))
     ap.add_argument("--output", default="ed_3x3.json")
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--shard-ids", type=int, nargs="+", default=[4, 5, 6, 7])
+    ap.add_argument("--skip-extreme-twists", action="store_true")
+    ap.add_argument("--exact-dbub", action="store_true", help="Compute exact zero-bin-width D_bub (omitted by default)")
     args = ap.parse_args()
 
     t0 = time.time()
     proj_cache, perm_cache = {}, {}
-    opener = gzip.open if args.results_4.endswith(".gz") else open
-    with opener(args.results_4, "rt", encoding="utf-8") as f:
-        d4 = json.load(f)
-    s4_b4 = [d4["samples"][str(j)] for j in range(256) if d4["samples"][str(j)]["beta"] == 4.0]
-    s4_b4.sort(key=lambda r: r["logweight"])
-    extremes = [s4_b4[0], s4_b4[1], s4_b4[len(s4_b4) // 2], s4_b4[-2], s4_b4[-1]]
     s4_tw_audit = []
-    for rec in extremes:
-        _, _, sd_e = diag_3x3_sector(4, 4, 4.0, rec["ax"], rec["ay"], proj_cache, perm_cache, need_ops=False)
-        all_ev = np.concatenate([v[0] for v in sd_e.values()])
-        e0 = float(all_ev.min())
-        lZ = -4.0 * e0 + math.log(float(np.exp(-4.0 * (all_ev - e0)).sum())) - math.log(len(all_ev))
-        s4_tw_audit.append(dict(
-            ax=rec["ax"], ay=rec["ay"], lw_hpc=rec["logweight"],
-            lZ_over_N_exact=lZ, E0_exact=e0, dlw=rec["logweight"] - lZ,
-        ))
+    if not args.skip_extreme_twists:
+        opener = gzip.open if args.results_4.endswith(".gz") else open
+        with opener(args.results_4, "rt", encoding="utf-8") as f:
+            d4 = json.load(f)
+        s4_b4 = [d4["samples"][str(j)] for j in range(256) if d4["samples"][str(j)]["beta"] == 4.0]
+        s4_b4.sort(key=lambda r: r["logweight"])
+        extremes = [s4_b4[0], s4_b4[1], s4_b4[len(s4_b4) // 2], s4_b4[-2], s4_b4[-1]]
+        for rec in extremes:
+            _, _, sd_e = diag_3x3_sector(4, 4, 4.0, rec["ax"], rec["ay"], proj_cache, perm_cache, need_ops=False)
+            all_ev = np.concatenate([v[0] for v in sd_e.values()])
+            e0 = float(all_ev.min())
+            lZ = -4.0 * e0 + math.log(float(np.exp(-4.0 * (all_ev - e0)).sum())) - math.log(len(all_ev))
+            s4_tw_audit.append(dict(
+                ax=rec["ax"], ay=rec["ay"], lw_hpc=rec["logweight"],
+                lZ_over_N_exact=lZ, E0_exact=e0, dlw=rec["logweight"] - lZ,
+            ))
 
     ax = ay = math.pi / 6.0
-    results_3x3 = {}
-    for U, nu, nd, sid in [(4.0, 4, 4, 4), (4.0, 4, 3, 5), (8.0, 4, 4, 6), (8.0, 4, 3, 7)]:
-        fr, br = eval_3x3_full_and_bubble(U, nu, nd, ax, ay, proj_cache, perm_cache, do_bubble=True)
-        entry = {}
-        for beta in BETAS:
-            fx, fy = fr[beta]["x"], fr[beta]["y"]
-            bx, by = br[beta]["x"], br[beta]["y"]
-            sf = 0.5 * (fx["sig_conn_eta"] + fy["sig_conn_eta"])
-            sb = 0.5 * (bx["sig_eta"] + by["sig_eta"])
-            nk = 0.5 * (fx["neg_k"] + fy["neg_k"])
-            Df = 0.5 * (fx["D_conn"] + fy["D_conn"])
-            Db = 0.5 * (bx["D"] + by["D"])
-            ff = Df + 0.5 * (fx["f_reg"] + fy["f_reg"])
-            fb = Db + 0.5 * (bx["f_reg"] + by["f_reg"])
-            fa = 0.5 * (fx["f_alias"] + fy["f_alias"])
-            entry[f"b{beta}"] = dict(
-                E0=fr[beta]["E0"], lZ=fr[beta]["lZ"],
-                neg_k=nk, D_raw=0.5 * (fx["D_raw"] + fy["D_raw"]), D_conn=Df,
-                bJm2=0.5 * (fx["bJm2"] + fy["bJm2"]),
-                f_reg=0.5 * (fx["f_reg"] + fy["f_reg"]), f_tot_conn=ff, f_alias=fa,
-                C0=0.5 * (fx["C0"] + fy["C0"]), M2=0.5 * (fx["M2"] + fy["M2"]),
-                bub_D=Db, bub_freg=0.5 * (bx["f_reg"] + by["f_reg"]), bub_ftot=fb,
-                mu_up=bx["mu_up"], mu_dn=bx["mu_dn"],
-                etas=ETAS,
-                sig_full_conn_eta=[round(float(x), 8) for x in sf],
-                sig_bub_eta=[round(float(x), 8) for x in sb],
-                ratio_conn=[round(float(a / b), 8) for a, b in zip(sf, sb)],
-                sig_full_om03=[round(float(x), 8) for x in 0.5 * (fx["sig_conn_om03"] + fy["sig_conn_om03"])],
-                sig_bub_om03=[round(float(x), 8) for x in 0.5 * (bx["sig_om03"] + by["sig_om03"])],
-            )
-        results_3x3[f"s{sid}"] = entry
+    all_specs = {
+        4: (4.0, 4, 4, 4, args.exact_dbub),
+        5: (4.0, 4, 3, 5, args.exact_dbub),
+        6: (8.0, 4, 4, 6, args.exact_dbub),
+        7: (8.0, 4, 3, 7, args.exact_dbub),
+    }
+    specs = [all_specs[s] for s in args.shard_ids]
+    if args.workers > 1:
+        with mp.get_context("spawn").Pool(min(args.workers, len(specs))) as pool:
+            pairs = list(pool.map(_worker_shard_3x3, specs))
+    else:
+        pairs = [_worker_shard_3x3(s) for s in specs]
+    results_3x3 = dict(pairs)
 
     u0_ctrl = compute_u0_mixed_ensemble_control(ax, ay)
     out = dict(
         twist_pt=[ax, ay],
+        bub_D_note=(
+            "Exact zero-bin-width D_bub (|dE| <= 1e-10, checked vs 1e-12) is computed only when "
+            "--exact-dbub is passed. In the archived bundle, the bin-width-sensitive D_bub/bub_freg "
+            "split is omitted rather than tabulating dw=0.02 histogram-binned values; only "
+            "binning-insensitive bub_ftot and sigma_bub(eta >= 0.1) are retained."
+        ),
+        regular_part_pole_bin_dw=0.02,
         note="results_3x3 pairs canonical full conductivity with a GC-Fermi-function bubble (mixed ensemble; NOT pure vertex corrections). See u0_mixed_ensemble_control and ed_3x3_gc.",
         shard4_extreme_twists=s4_tw_audit,
         u0_mixed_ensemble_control=u0_ctrl,

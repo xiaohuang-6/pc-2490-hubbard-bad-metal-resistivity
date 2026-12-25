@@ -1,0 +1,105 @@
+{
+  "pc_id": "PC-002490",
+  "title": "Vertex-corrected resistivity of the 2D Hubbard model in the intermediate-temperature bad-metal regime",
+  "status": "partial_result",
+  "claims_full_solution": false,
+  "overlap_checked_date": "2026-12-25",
+  "existing_submissions_found": 0,
+  "dataset": {
+    "shards": 8,
+    "samples_per_shard": 256,
+    "total_samples": 2048,
+    "raw_bytes": 8218897,
+    "compressed_bytes": 3258614,
+    "nan_or_inf_count": 0,
+    "clusters": [
+      {"shards": [0, 1, 2, 3], "X": 4, "Y": 2, "boundary_y": "open", "U_values": [4, 8], "sectors": [[4, 4], [3, 3]]},
+      {"shards": [4, 5, 6, 7], "X": 3, "Y": 3, "boundary_y": "periodic", "U_values": [4, 8], "sectors": [[4, 4], [4, 3]]}
+    ],
+    "betas": [0.5, 1.0, 2.0, 4.0],
+    "dt": 0.25,
+    "t_max": 20.0,
+    "nyquist_omega": 12.566370614359172
+  },
+  "solver_audit": {
+    "operator_bug_found": false,
+    "bit_exact_replay_shards_0_to_4_max_err": 0.0,
+    "fd_peierls_J_err_eps1e4": 2.73e-7,
+    "fd_peierls_Kx_err_eps1e4": 1.32e-6,
+    "open_y_gauge_H_err": 5.11e-14,
+    "open_y_gauge_J_err": 1.53e-14,
+    "expm_multiply_imag_rel_err_U8_b4": 1.74e-14,
+    "expm_multiply_real_max_dC_U8_b4": 8.84e-14,
+    "enhanced_solver_archived": "data/solve_fixed.py.gz",
+    "methodological_gaps_in_original": [
+      "omits diamagnetic kinetic term <Kx>/L required for f-sum rule",
+      "omits <Jx>/L needed to separate connected vs raw Drude weight at fixed twist",
+      "omits single-particle Green function / current bubble needed for vertex corrections",
+      "random twist sampling causes ESS=11.39/64 collapse on Shard 4 beta=4.0",
+      "dt=0.25 produces 1.0%-2.14% Nyquist aliasing and 23%-32% FD4 M2 bias at U=8",
+      "odd-L shards 5 and 7 run in spin-polarized Sz=+1/2 sector (4,3)",
+      "4x2 shards use open y boundary conditions (2-leg ladder)"
+    ]
+  },
+  "certified_results": {
+    "exact_beta0_moments": {
+      "4x2_44": {"M0": "8/7", "M2_over_U2": "32/49"},
+      "4x2_33": {"M0": "15/14", "M2_over_U2": "225/392"},
+      "3x3_44": {"M0": "10/9", "M2_over_U2": "50/81"},
+      "3x3_43": {"M0": "19/18", "M2_over_U2": "5/9"}
+    },
+    "canonical_4x2_ed": {
+      "ensembles": 16,
+      "max_annealed_kohn_err": 3.08e-15,
+      "max_quenched_kohn_err": 6.92e-8,
+      "max_abs_z_C0": 1.53,
+      "max_abs_z_sigDC_03": 1.90,
+      "drude_fraction_b4": {"s0": 0.102, "s1": 0.703, "s2": 0.020, "s3": 0.518},
+      "nyquist_alias_fraction_b4": {"s0": 0.000115, "s1": 0.000133, "s2": 0.02036, "s3": 0.01005}
+    },
+    "grand_canonical_4x2_ed": {
+      "ensembles": 24,
+      "max_U0_vertex_err": 1.63e-8,
+      "max_U0_thermo_fsum_err": 2.22e-16,
+      "max_interacting_annealed_fsum_err": 2.50e-6,
+      "vertex_ratio_U8_n075_eta05": {"b0.5": 1.744, "b1.0": 1.704, "b2.0": 1.564, "b4.0": 1.509},
+      "bubble_fsum_deficit_half_filling_b4": {"U4": -0.4465, "U8": -0.5151}
+    },
+    "periodic_3x3_torus_ed": {
+      "twist_pt": [0.5235987755982988, 0.5235987755982988],
+      "shard4_b4_ESS": 11.39,
+      "shard4_b4_wmax": 0.227,
+      "shard4_E0_swing_t": 2.11992,
+      "shard4_lZ_spread": 6.1816,
+      "shard4_exact_Z_ratio": 483.8,
+      "vertex_ratio_s6_U8_44_b05": {"eta0.3": 1.526, "eta0.5": 1.284, "eta1.0": 1.105},
+      "nyquist_alias_fraction_s6_b4": 0.02144
+    },
+    "window_kernels": {
+      "fk_min_rel": -4.24e-16,
+      "fk_hwhm_omega": 0.18225,
+      "fk_sidelobe_max_rel": 0.000267,
+      "hann_min_rel": -0.026707,
+      "s4_b4_hann_min": -0.1070,
+      "s4_b4_fk_min": 0.0015366,
+      "s2_b4_fk_min": -0.000990,
+      "s2_b4_neg_fk_samples": "58/64"
+    }
+  },
+  "verification": {
+    "verifier": "verify.py (pure Python stdlib)",
+    "runner": "verify.sh",
+    "double_run_byte_identical": true,
+    "tamper_tests_rejected": 8,
+    "tamper_tests_total": 8
+  },
+  "verified_sources": [
+    {"ref": "Qin et al., Annu. Rev. Condens. Matter Phys. 13, 275-302 (2022)", "arxiv": "2104.00064", "access": "HTML Secs. 5.4, 6.2"},
+    {"ref": "Vucicevic et al., Phys. Rev. Lett. 123, 036601 (2019)", "arxiv": "1811.08343", "access": "LaTeX cluster_cond.tex"},
+    {"ref": "Pham & Khatami (2026)", "arxiv": "2602.03771", "access": "HTML v1 Eqs. (5)-(6), Sec. IV.5"},
+    {"ref": "Brown et al., Science 363, 379-382 (2019)", "arxiv": "1802.09456", "access": "abstract"},
+    {"ref": "Huang et al., Science 366, 987-990 (2019)", "arxiv": "1806.08346", "access": "abstract"},
+    {"ref": "Kokalj, Phys. Rev. B 95, 041110 (2017)", "arxiv": "1512.00875", "access": "abstract"},
+    {"ref": "Scalapino, White, & Zhang, Phys. Rev. B 47, 7995 (1993)", "doi": "10.1103/PhysRevB.47.7995", "access": "citation context"}
+  ]
+}

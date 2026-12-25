@@ -1,0 +1,82 @@
+{
+  "files": {
+    "README.md": {
+      "bytes": 6600,
+      "sha256": "77423dd8fd5bcd331b1d0ac02138fb3f047161ffc723e0738827ae79b6af514b"
+    },
+    "check_output.txt": {
+      "bytes": 1058,
+      "sha256": "6834bcc7630e70808328c8c6938f139113c7f3e9df649fe8ca1a3fa360bdceca"
+    },
+    "data/analysis_bundle.json.gz": {
+      "bytes": 188546,
+      "sha256": "7576492abb2b77c19e4474e40bf076c7d3b8c867c917376a07e4c85d579b513d"
+    },
+    "data/manifest.json": {
+      "bytes": 3309,
+      "sha256": "8727e0a5dd94b071ab6b1f798587f6c9132de76adf0e49173105b00dde8ca248"
+    },
+    "data/results_0.json.gz": {
+      "bytes": 410848,
+      "sha256": "136f8d452128415ec6f112a17751c7373950bbdd597cb4790e179a276c6fbeba"
+    },
+    "data/results_1.json.gz": {
+      "bytes": 404291,
+      "sha256": "71c8282908360c26ca23f08106ae9350ec5d436c5ad0a177c1210b6662d87566"
+    },
+    "data/results_2.json.gz": {
+      "bytes": 412308,
+      "sha256": "097a5b1244d3d6f906e47ce39e76de6d0edebcedb866539981c0faaab925a9d5"
+    },
+    "data/results_3.json.gz": {
+      "bytes": 405882,
+      "sha256": "cfe1ab6aeb0dbebc37a2d5cbf880d0ced70867f666377956383ba963ae86b7ee"
+    },
+    "data/results_4.json.gz": {
+      "bytes": 406137,
+      "sha256": "501fbef469c9d8ca00cd658f5d821cf20661b612e1a5920c3c684cdeb1fb8501"
+    },
+    "data/results_5.json.gz": {
+      "bytes": 404217,
+      "sha256": "2821c4025525a8e5e918cac3656596513b0b40c3fd7abe391ccebb8f2b403d82"
+    },
+    "data/results_6.json.gz": {
+      "bytes": 409411,
+      "sha256": "dc3712fcbb55cf080b724a990be1678936eb2c0c7d16fbbea3066644d57fbc06"
+    },
+    "data/results_7.json.gz": {
+      "bytes": 405520,
+      "sha256": "8e9a4373cd4359a826632babdcc8e1b66e43346cd48cca6845c39be3ed5c2a14"
+    },
+    "data/solve.py.gz": {
+      "bytes": 2362,
+      "sha256": "dfe94b402e7aed4e92aa26940c9cd737b8e95bb60afabb51088072078d234409"
+    },
+    "data/solve_fixed.py.gz": {
+      "bytes": 3137,
+      "sha256": "948879bcd2986de7453b01faa3d636128b2c4214882521665ba9c6b3c9987065"
+    },
+    "log.md": {
+      "bytes": 4312,
+      "sha256": "8478607d7fd9add671415b09b5d61d615b88ba84f11806ed8aff715ba9293649"
+    },
+    "proof.md": {
+      "bytes": 31399,
+      "sha256": "bdcd47d20aa5f6c3679f039518e48c1d4b013069710b66c10953e92f6986113c"
+    },
+    "summary.json": {
+      "bytes": 4631,
+      "sha256": "8e1b430106f9dabb2a42a6311c947c524edabfaef8443a55d5eed7912c5067e6"
+    },
+    "verify.py": {
+      "bytes": 22985,
+      "sha256": "2b01c2c847fd1b3ae76d5d2fa5335b286fc6f1150025337e732df68a994ccb04"
+    },
+    "verify.sh": {
+      "bytes": 127,
+      "sha256": "cee6d9ecb9e6298477ea0b7f4a6458944c3735712f880b6374828fa63a1eb6f3"
+    }
+  },
+  "pc_id": "PC-002490",
+  "repo": "pc-2490-hubbard-bad-metal-resistivity"
+}
